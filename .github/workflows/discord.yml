@@ -1,0 +1,135 @@
+name: Discord
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, review_requested, closed]
+  pull_request_review:
+    types: [submitted]
+  issues:
+    types: [opened, reopened, closed]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v8
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_MENTIONS: ${{ secrets.DISCORD_MENTIONS }}
+        with:
+          script: |
+            const { DISCORD_WEBHOOK_URL, DISCORD_MENTIONS } = process.env
+            if (!DISCORD_WEBHOOK_URL) {
+              core.warning('DISCORD_WEBHOOK_URL 시크릿이 없어 알림을 건너뜁니다')
+              return
+            }
+
+            const COLOR = { green: 0x2da44e, purple: 0x8250df, red: 0xcf222e, blue: 0x0969da, orange: 0xfb8500, gray: 0x6e7781 }
+            const CREATION_WINDOW_MS = 15000
+
+            let discordIds = {}
+            try {
+              discordIds = Object.fromEntries(
+                Object.entries(JSON.parse(DISCORD_MENTIONS || '{}')).map(([login, id]) => [login.toLowerCase(), String(id)]),
+              )
+            } catch {
+              core.warning('DISCORD_MENTIONS가 올바른 JSON이 아니라 멘션 없이 보냅니다')
+            }
+
+            const { payload, eventName } = context
+            const { action, repository, sender } = payload
+            const escape = (text) => text.replace(/[\\`*_~|\[\]<>#@]/g, '\\$&')
+
+            const changes = (pr) => {
+              const total = pr.additions + pr.deletions
+              const added = Math.min(pr.deletions ? 4 : 5, Math.max(pr.additions ? 1 : 0, Math.round((pr.additions / total) * 5)))
+              const bar = total ? '🟩'.repeat(added) + '🟥'.repeat(5 - added) : '⬜'.repeat(5)
+              return `\n${bar}  **+${pr.additions}** **−${pr.deletions}** · 파일 ${pr.changed_files}개`
+            }
+
+            let item, kind, status, color, time, url
+            let stats = ''
+            let reviewers = []
+
+            if (eventName === 'pull_request') {
+              item = payload.pull_request
+              kind = 'PR'
+              const createdAt = Date.parse(item.created_at)
+
+              if (action === 'review_requested') {
+                if (item.draft || Date.parse(item.updated_at) - createdAt < CREATION_WINDOW_MS) return
+                reviewers = payload.requested_reviewer ? [payload.requested_reviewer] : []
+                status = '리뷰 요청'
+                color = COLOR.blue
+                time = item.updated_at
+              } else if (action === 'closed') {
+                status = item.merged ? '머지됨' : '닫힘'
+                color = item.merged ? COLOR.purple : COLOR.red
+                time = item.closed_at
+              } else {
+                if (action === 'opened') {
+                  const wait = createdAt + CREATION_WINDOW_MS + 5000 - Date.now()
+                  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+                  const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: item.number })
+                  item = data
+                }
+                status = { opened: item.draft ? '초안' : '', reopened: '다시 열림', ready_for_review: '리뷰 준비 완료' }[action]
+                color = item.draft ? COLOR.gray : COLOR.green
+                time = action === 'opened' ? item.created_at : item.updated_at
+                if (!item.draft) reviewers = item.requested_reviewers || []
+              }
+              stats = changes(item)
+            } else if (eventName === 'pull_request_review') {
+              const { review } = payload
+              item = payload.pull_request
+              kind = 'PR'
+              if (review.state === 'approved') return
+              if (review.state === 'commented' && review.user.login === item.user.login) return
+              const changesRequested = review.state === 'changes_requested'
+              status = changesRequested ? '수정 요청' : '리뷰 코멘트'
+              color = changesRequested ? COLOR.red : COLOR.blue
+              time = review.submitted_at
+              url = review.html_url
+            } else {
+              item = payload.issue
+              kind = '이슈'
+              if (action === 'closed') {
+                const done = item.state_reason === 'completed'
+                status = done ? '해결됨' : '닫힘'
+                color = done ? COLOR.purple : COLOR.gray
+                time = item.closed_at
+              } else {
+                status = action === 'reopened' ? '다시 열림' : ''
+                color = COLOR.orange
+                time = action === 'reopened' ? item.updated_at : item.created_at
+              }
+            }
+
+            url ||= item.html_url
+            const ids = [...new Set(reviewers.map((user) => discordIds[user.login.toLowerCase()]).filter(Boolean))]
+            const place = `${escape(repository.name)} | ${kind} #${item.number}${status ? ` · **${status}**` : ''}`
+
+            const message = {
+              content: ids.length ? `${ids.map((id) => `<@${id}>`).join(' ')} 리뷰 부탁해요!` : undefined,
+              allowed_mentions: { parse: [], users: ids },
+              embeds: [
+                {
+                  author: { name: sender.login, url: sender.html_url, icon_url: sender.avatar_url },
+                  description: `${place}\n### [${escape(item.title)}](${url})${stats}`,
+                  color,
+                  timestamp: time,
+                },
+              ],
+              components: [{ type: 1, components: [{ type: 2, style: 5, label: `${kind} 보러 가기`, url }] }],
+            }
+
+            const response = await fetch(`${DISCORD_WEBHOOK_URL}?with_components=true`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(message),
+            })
+            if (!response.ok) core.setFailed(`Discord 응답 ${response.status}: ${await response.text()}`)
